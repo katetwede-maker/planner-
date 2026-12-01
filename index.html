@@ -139,6 +139,8 @@ button.chip:hover{border-color:var(--sage)}
 .chip.sun svg circle{fill:currentColor}
 .chip.over{background:var(--danger-soft);border-color:transparent;color:var(--danger)}
 .crumb{font-size:12.5px;color:var(--muted);margin-right:2px}
+.t-note{font-size:12.5px;line-height:1.4;color:var(--muted);margin-top:2px;overflow-wrap:anywhere}
+.code-box{display:block;width:100%;border:1px solid var(--line);border-radius:10px;padding:8px 10px;background:var(--surface-2);font:12px/1.4 ui-monospace,SFMono-Regular,Menlo,monospace;color:var(--ink,#1F1F1F);overflow-wrap:anywhere;user-select:all}
 .sec-dot{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:6px;vertical-align:1px}
 .actions{display:flex;gap:2px;flex:none;margin:-4px -2px -4px 0}
 .actions .icon-btn{opacity:0}
@@ -377,7 +379,7 @@ const FIREBASE_CONFIG = {
 };
 const FIREBASE_SDK = 'https://www.gstatic.com/firebasejs/10.12.2/';
 /* Bump together with version.json on every update so open copies reload themselves. */
-const APP_VERSION = '2026-11-25.1';
+const APP_VERSION = '2026-12-01.1';
 (function () {
 'use strict';
 
@@ -730,6 +732,7 @@ function cloudReady() {
   if (!sync.ready) markReady();
   else { pruneOld(); rollRecurring(); ensureSeries(); render(); }
   cloudBackup();
+  setTimeout(() => pocketSync(false), 800);
 }
 function markReady() {
   clearTimeout(loadTimer);
@@ -923,6 +926,139 @@ function rollRecurring() {
     n++;
   });
   if (n) queueSave('tasks');
+}
+
+
+/* ================= Pocket tasks =================
+   Claude reads action items from Kate's Pocket recordings on a schedule, encrypts each one with
+   this planner's public key and adds it to inbox/pocket.json in this repository. The planner
+   decrypts them with the private key (kept only in Firestore at users/{uid}/planner/pocket),
+   files each task in the section Claude chose, and remembers which ones it has added so a task
+   is never added twice (even after you delete it). The repository only ever holds encrypted text. */
+const POCKET_URL = 'https://raw.githubusercontent.com/katetwede-maker/planner-/main/inbox/pocket.json';
+const POCKET_INFO = 'kates-planner-pocket';
+const pocket = { state: null, loaded: false, busy: false, repoKey: null, last: 0 };
+const pocketRef = () => FB.doc(fb.db, 'users', sync.user.uid, 'planner', 'pocket');
+const b64 = buf => { let s = ''; new Uint8Array(buf).forEach(c => { s += String.fromCharCode(c); }); return btoa(s); };
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+async function pocketLoad() {
+  if (sync.mode !== 'cloud' || !sync.user) return null;
+  const snap = await FB.getDocFromServer(pocketRef());
+  pocket.state = snap.exists() ? snap.data() : null;
+  pocket.loaded = true;
+  return pocket.state;
+}
+async function pocketSetup() {
+  if (!canEdit()) return;
+  try {
+    const cur = await pocketLoad();
+    if (cur && cur.pub && cur.priv) { render(); return; }
+    const kp = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
+    const pub = b64(await crypto.subtle.exportKey('raw', kp.publicKey));
+    const priv = JSON.stringify(await crypto.subtle.exportKey('jwk', kp.privateKey));
+    await FB.setDoc(pocketRef(), { pub, priv, seen: {}, createdAt: Date.now() });
+    pocket.state = { pub, priv, seen: {} };
+    toast('Pocket tasks are set up. Copy the connection code and send it to Claude.');
+    pocketRefresh();
+  } catch (e) { toast('Couldn’t set up Pocket tasks. Check your connection and try again.'); }
+  render();
+}
+async function pocketDecrypt(priv, x) {
+  const epk = await crypto.subtle.importKey('raw', unb64(x.e), { name: 'ECDH', namedCurve: 'P-256' }, false, []);
+  const bits = await crypto.subtle.deriveBits({ name: 'ECDH', public: epk }, priv, 256);
+  const hk = await crypto.subtle.importKey('raw', bits, 'HKDF', false, ['deriveKey']);
+  const key = await crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: new Uint8Array(0), info: new TextEncoder().encode(POCKET_INFO) }, hk, { name: 'AES-GCM', length: 256 }, false, ['decrypt']);
+  const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(x.iv) }, key, unb64(x.ct));
+  return JSON.parse(new TextDecoder().decode(pt));
+}
+/* Find the sub-tab or section whose name best matches Claude's hint (e.g. "LDCT" → "LDCT compliance"). */
+function bestMatch(list, hint) {
+  const norm = v => String(v || '').toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  const hs = (Array.isArray(hint) ? hint : [hint]).map(norm).filter(Boolean);
+  let best = null, bs = 0;
+  hs.forEach(h => list.forEach(x => {
+    const n = norm(x.name); if (!n) return;
+    const words = h.split(' ').filter(w => w.length > 2), nw = n.split(' ');
+    const sc = n === h ? 4 : (n.includes(h) || h.includes(n)) ? 3 : words.filter(w => nw.includes(w)).length ? 2 : 0;
+    if (sc > bs) { bs = sc; best = x; }
+  }));
+  return best;
+}
+function pocketPlace(p) {
+  const sec = ['react', 'work', 'wellness', 'athletics', 'michael'].includes(p.section) ? p.section : 'inbox';
+  if (sec === 'inbox') return { section: 'inbox', subtab: null, list: null };
+  const tab = SEC[sec].tabs ? bestMatch(S.config.subtabs[sec] || [], p.subtab) : null;
+  const lst = p.list ? bestMatch(listsOf(sec, tab ? tab.id : null), p.list) : null;
+  return { section: sec, subtab: tab ? tab.id : null, list: lst ? lst.id : null };
+}
+async function pocketSync(force) {
+  if (pocket.busy || sync.mode !== 'cloud' || !canEdit() || !navigator.onLine) return;
+  if (!force && Date.now() - pocket.last < 60000) return;
+  pocket.busy = true; pocket.last = Date.now();
+  try {
+    const d = await pocketLoad();
+    if (!d || !d.priv) return;
+    const r = await fetch(POCKET_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    if (!r.ok) return;
+    const inbox = await r.json();
+    pocket.repoKey = inbox && inbox.key || null;
+    const seen = d.seen || {};
+    const fresh = (inbox && Array.isArray(inbox.items) ? inbox.items : []).filter(x => x && x.h && !seen[x.h]);
+    if (!fresh.length) { if (force) toast('No new Pocket tasks.'); return; }
+    const priv = await crypto.subtle.importKey('jwk', JSON.parse(d.priv), { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
+    const mark = {}, added = [], td = today();
+    for (const x of fresh) {
+      mark['seen.' + x.h] = Date.now();
+      let p; try { p = await pocketDecrypt(priv, x); } catch (e) { continue; }
+      const id = 'pk' + x.h.slice(0, 16);
+      if (S.tasks[id] || !p || !String(p.title || '').trim()) continue;
+      const where = pocketPlace(p);
+      const due = /^\d{4}-\d{2}-\d{2}$/.test(p.due || '') ? p.due : null;
+      S.tasks[id] = { id, title: String(p.title).trim().slice(0, 200), done: false, doneAt: null, parent: null, section: where.section, subtab: where.subtab, list: where.list,
+        due, eod: where.section === 'inbox' || p.today ? td : null, order: Date.now() + added.length, note: p.note ? String(p.note).slice(0, 300) : null, from: 'pocket' };
+      added.push(S.tasks[id]);
+    }
+    if (added.length) {
+      queueSave('tasks');
+      const names = added.map(t => t.title);
+      toast('Added ' + plural(added.length, 'task') + ' from Pocket: ' + (names.length > 2 ? names.slice(0, 2).join('; ') + '…' : names.join('; ')));
+      render();
+    }
+    await FB.updateDoc(pocketRef(), mark);
+    Object.assign(seen, mark);
+  } catch (e) {
+  } finally { pocket.busy = false; if (ui.modal && ui.modal.type === 'data') renderModal(); }
+}
+async function pocketRefresh() {
+  try {
+    await pocketLoad();
+    const r = await fetch(POCKET_URL + '?t=' + Date.now(), { cache: 'no-store' });
+    if (r.ok) { const j = await r.json(); pocket.repoKey = j && j.key || null; }
+  } catch (e) { pocket.loaded = true; }
+  if (ui.modal && ui.modal.type === 'data') renderModal();
+}
+function pocketCopy() {
+  const code = pocket.state && pocket.state.pub;
+  if (!code) return;
+  try { navigator.clipboard.writeText(code).then(() => { toast('Connection code copied. Paste it to Claude.'); renderToast(); }, () => { toast('Select the code and copy it.'); renderToast(); }); }
+  catch (e) { toast('Select the code and copy it.'); renderToast(); }
+}
+function pocketSettings() {
+  let h = '<div class="set-sec"><h3>Pocket tasks</h3>';
+  const st = pocket.state;
+  if (!pocket.loaded) h += '<p class="dlg-text" style="margin:0">Checking…</p>';
+  else if (!st || !st.pub) {
+    h += '<div class="set-row"><span class="dlg-text" style="margin:0;flex:1 1 240px">Let Claude add the action items from your Pocket recordings here, each filed in the right section.</span><button type="button" class="btn ghost small" data-action="pocket-setup">Set up</button></div>';
+  } else {
+    const linked = pocket.repoKey && pocket.repoKey === st.pub;
+    h += '<p class="dlg-text" style="margin:0 0 8px">' + (linked
+      ? 'Connected. New Pocket tasks show up whenever the planner is open or opened, with a note saying which meeting they came from.'
+      : 'Almost done: copy this connection code and send it to Claude in your planner chat.') + '</p>' +
+      '<code class="code-box" id="pocket-code">' + esc(st.pub) + '</code>' +
+      '<div class="set-row" style="margin-top:8px"><span class="grow"></span><button type="button" class="btn ghost small" data-action="pocket-copy">Copy code</button>' +
+      (linked ? '<button type="button" class="btn ghost small" data-action="pocket-check">Check now</button>' : '') + '</div>';
+  }
+  return h + '</div>';
 }
 
 /* ================= task logic ================= */
@@ -1278,6 +1414,7 @@ function renderTask(t, depth, opts) {
   h += ui.editing === t.id
     ? '<input class="title-input" id="edit-' + t.id + '" data-edit="' + t.id + '" value="' + title + '" aria-label="Task name" autocomplete="off">'
     : '<div class="title" data-action="edit" data-id="' + t.id + '">' + title + '</div>';
+  if (t.note) h += '<div class="t-note">' + esc(t.note) + '</div>';
   if (meta.length) h += '<div class="meta">' + meta.join('') + '</div>';
   h += '</div><div class="actions">';
   h += '<button class="icon-btn sun-btn' + (pinned ? ' on' : '') + '" data-action="pin" data-id="' + t.id + '" title="' + (pinned ? 'Remove from By EOD' : 'Add to By EOD') + '" aria-label="' + (pinned ? 'Remove from By EOD' : 'Add to By EOD') + '">' + icon('sun') + '</button>';
@@ -1626,6 +1763,7 @@ function renderModal() {
       '<p class="dlg-sub">' + plural(n, 'task') + ' and ' + plural(w, 'workout') + ' saved.</p>' +
       (who ? '<div class="set-sec"><h3>Account</h3><div class="set-row"><span class="dlg-text" style="margin:0">Signed in as ' + esc(who) + '</span><span class="grow"></span><button type="button" class="btn ghost small" data-action="sign-out">Sign out</button></div></div>' : '') +
       '<div class="set-sec"><h3>Restore</h3><div class="set-row"><span class="dlg-text" style="margin:0;flex:1 1 240px">Missing tasks? Bring them back from an earlier copy. This only adds tasks back; it never removes anything.</span><button type="button" class="btn ghost small" data-action="open-restore">Restore tasks…</button></div></div>' +
+      pocketSettings() +
       '<div class="set-sec"><h3>Import data</h3><p class="dlg-text" style="margin:0 0 8px">Paste data copied from your old planner. It replaces what’s here now.</p>' +
       '<textarea id="import-text" class="data-text" style="height:90px" placeholder="Paste your data here" aria-label="Data to import"></textarea>' +
       '<div class="set-row" style="margin-top:8px"><span class="grow"></span><button type="button" class="btn primary small" data-action="import-data">Import data</button></div></div>' +
@@ -1643,7 +1781,7 @@ function renderModal() {
 }
 
 /* ================= events ================= */
-const READ_ONLY_OK = new Set(['collapse', 'tab', 'week-prev', 'week-next', 'week-today', 'close-modal', 'backdrop', 'confirm-no', 'more', 'due', 'open-data', 'copy-data', 'forgot', 'sign-out', 'open-restore', 'restore-pick', 'restore-back', 'restore-toggle', 'restore-all', 'restore-paste', 'restore-compare', 'restore-show-done']);
+const READ_ONLY_OK = new Set(['collapse', 'tab', 'week-prev', 'week-next', 'week-today', 'close-modal', 'backdrop', 'confirm-no', 'more', 'due', 'open-data', 'copy-data', 'forgot', 'sign-out', 'open-restore', 'restore-pick', 'restore-back', 'restore-toggle', 'restore-all', 'restore-paste', 'restore-compare', 'restore-show-done', 'pocket-copy']);
 function importData(text) {
   let d = null;
   try { d = JSON.parse(String(text || '').trim()); } catch (e) {}
@@ -1950,7 +2088,10 @@ document.addEventListener('click', e => {
       S.config.activities.forEach(x => { if (x.group === id) x.group = null; });
       S.config.groups = S.config.groups.filter(g => g.id !== id); queueSave('config'); break;
     }
-    case 'open-data': ui.modal = { type: 'data' }; break;
+    case 'open-data': ui.modal = { type: 'data' }; pocketRefresh(); break;
+    case 'pocket-setup': pocketSetup(); break;
+    case 'pocket-copy': pocketCopy(); return;
+    case 'pocket-check': pocketSync(true); break;
     case 'open-restore': openRestore(); break;
     case 'restore-pick': { const c = ui.modal && ui.modal.copies && ui.modal.copies.find(x => x.id === id); if (c) pickCopy(c); break; }
     case 'restore-back': ui.modal = ui.modal && ui.modal.back ? ui.modal.back : (openRestore(), ui.modal); break;
@@ -2127,7 +2268,8 @@ function checkDay() {
   render();
 }
 setInterval(() => { checkDay(); if (sync.rollPending && canEdit()) dayRoll(); }, 60000);
-document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkDay(); checkForUpdate(); } });
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { checkDay(); checkForUpdate(); pocketSync(false); } });
+setInterval(() => pocketSync(false), 15 * 60 * 1000);
 
 /* ---- auto-update: reload when a newer version has been published ---- */
 let updateChecking = false;
